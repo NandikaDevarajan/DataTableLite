@@ -28,6 +28,7 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 using System;
 using System.Data;
+using System.Runtime.CompilerServices;
 
 namespace ColumnStore.Data
 {
@@ -73,6 +74,9 @@ namespace ColumnStore.Data
 
         // The owning table, or null while the column belongs to none.
         private DataTable table;
+
+        // Number of cell writes this column has seen. Never reset, so an observer can compare two readings.
+        private Int64 version;
         #endregion
 
         #region Constructor / Destructor
@@ -160,6 +164,16 @@ namespace ColumnStore.Data
         public DataTable Table
         {
             get { return this.table; }
+        }
+
+        /// <summary>
+        /// Change version of the column's data: increases on every cell write (a value or a null) and when the column's
+        /// data is cleared. It never decreases, so two equal readings mean no cell of this column was written in
+        /// between. Row membership changes (rows added or deleted) are counted by <see cref="DataRowCollection.Version"/>.
+        /// </summary>
+        public Int64 Version
+        {
+            get { return this.version; }
         }
 
         /// <summary>
@@ -377,6 +391,15 @@ namespace ColumnStore.Data
         {
             this.table = owningTable;
             this.ordinal = newOrdinal;
+        }
+
+        /// <summary>
+        /// Records one change to the column's data. Called by every write path of the typed column.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void IncrementVersion()
+        {
+            this.version++;
         }
 
         /// <summary>

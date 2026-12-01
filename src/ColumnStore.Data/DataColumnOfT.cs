@@ -39,6 +39,7 @@
 //   See 03_Design.md section 2.2.
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
@@ -75,6 +76,10 @@ namespace ColumnStore.Data
         // it were never touched and are therefore null, which is what lets row creation cost nothing per column
         // while an unpopulated cell still reads as null. Only meaningful when nullFlags is present.
         private Int32 highestWrittenRowIndex;
+
+        // The column's search index, or null when it has none. Checked once per write; a column without an index pays
+        // one predictable branch and nothing else.
+        private IDataColumnSearchIndex<T> searchIndex;
         #endregion
 
         #region Constructor / Destructor
@@ -165,7 +170,77 @@ namespace ColumnStore.Data
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set(Int32 rowIndex, T value)
         {
+            if (this.searchIndex != null)
+            {
+                SetAndMaintainIndex(rowIndex, value);
+                return;
+            }
+            SetCell(rowIndex, value);
+        }
+
+        /// <summary>
+        /// Sets the cell to null.
+        /// </summary>
+        /// <param name="rowIndex">Physical row index.</param>
+        /// <exception cref="InvalidOperationException">The column does not allow null.</exception>
+        /// <exception cref="IndexOutOfRangeException">The index is negative.</exception>
+        public void SetNull(Int32 rowIndex)
+        {
+            if (this.searchIndex != null)
+            {
+                SetNullAndMaintainIndex(rowIndex);
+                return;
+            }
+            SetNullCell(rowIndex);
+        }
+
+        /// <summary>
+        /// True when the column has a search index (see <see cref="CreateSearchIndex{TKey}"/>).
+        /// </summary>
+        public Boolean HasSearchIndex
+        {
+            get { return this.searchIndex != null; }
+        }
+
+        /// <summary>
+        /// Makes the column searchable: creates an index that finds rows by key and is kept current on every write.
+        /// Replaces any index the column already has. Rows already in the table are indexed on the first search.
+        /// </summary>
+        /// <typeparam name="TKey">The key type.</typeparam>
+        /// <param name="keySelector">Turns a cell value into its key. A null key leaves the row out of the index.</param>
+        /// <param name="keyComparer">Compares keys; null for the key type's default comparer.</param>
+        /// <returns>The index.</returns>
+        public DataColumnSearchIndex<T, TKey> CreateSearchIndex<TKey>(Func<T, TKey> keySelector, IEqualityComparer<TKey> keyComparer)
+        {
+            DataColumnSearchIndex<T, TKey> index = new DataColumnSearchIndex<T, TKey>(this, keySelector, keyComparer);
+            this.searchIndex = index;
+            return index;
+        }
+
+        /// <summary>
+        /// Makes the column searchable by its own values, compared with <paramref name="valueComparer"/>.
+        /// </summary>
+        /// <param name="valueComparer">Compares values; null for the type's default comparer.</param>
+        /// <returns>The index.</returns>
+        public DataColumnSearchIndex<T, T> CreateSearchIndex(IEqualityComparer<T> valueComparer)
+        {
+            return CreateSearchIndex<T>(value => value, valueComparer);
+        }
+
+        /// <summary>
+        /// Removes the column's search index, if it has one. Writes no longer maintain it.
+        /// </summary>
+        public void DropSearchIndex()
+        {
+            this.searchIndex = null;
+        }
+
+        // The write itself: the original Set.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetCell(Int32 rowIndex, T value)
+        {
             this.valueStorage.Set(rowIndex, value);
+            IncrementVersion();
             if (this.nullFlags != null)
             {
                 // Advance the watermark, then read the bit and clear it only if it was actually set. Skipping the
@@ -183,16 +258,12 @@ namespace ColumnStore.Data
             }
         }
 
-        /// <summary>
-        /// Sets the cell to null.
-        /// </summary>
-        /// <param name="rowIndex">Physical row index.</param>
-        /// <exception cref="InvalidOperationException">The column does not allow null.</exception>
-        /// <exception cref="IndexOutOfRangeException">The index is negative.</exception>
-        public void SetNull(Int32 rowIndex)
+        // The null write itself: the original SetNull.
+        private void SetNullCell(Int32 rowIndex)
         {
             if (this.nullFlags == null) { throw new InvalidOperationException($"Column '{this.ColumnName}' does not allow null values."); }
             this.nullFlags.Set(rowIndex, true);
+            IncrementVersion();
             if (rowIndex > this.highestWrittenRowIndex)
             {
                 if (rowIndex > this.highestWrittenRowIndex + 1) { MarkSkippedRowsNull(rowIndex); }
@@ -287,6 +358,8 @@ namespace ColumnStore.Data
             this.valueStorage.Clear();
             if (this.nullFlags != null) { this.nullFlags.Clear(); }
             this.highestWrittenRowIndex = NEVER_WRITTEN;
+            IncrementVersion();
+            if (this.searchIndex != null) { this.searchIndex.OnClear(this.Version); }
         }
         #endregion
 
@@ -344,6 +417,47 @@ namespace ColumnStore.Data
         }
         #endregion
 
+        #region Private Methods for the Search Index
+        // Set on a column with a search index: captures the old value of a row the index holds, writes, then moves the
+        // row to its new key. Kept out of Set so a column without an index never pays for it.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void SetAndMaintainIndex(Int32 rowIndex, T value)
+        {
+            IDataColumnSearchIndex<T> index = this.searchIndex;
+            Boolean hadValue = TryReadOldValue(index, rowIndex, out T oldValue);
+            SetCell(rowIndex, value);
+            index.OnWrite(rowIndex, hadValue, oldValue, true, value, this.Version);
+        }
+
+        // SetNull on a column with a search index: the row leaves its key.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void SetNullAndMaintainIndex(Int32 rowIndex)
+        {
+            IDataColumnSearchIndex<T> index = this.searchIndex;
+            Boolean hadValue = TryReadOldValue(index, rowIndex, out T oldValue);
+            SetNullCell(rowIndex);
+            index.OnWrite(rowIndex, hadValue, oldValue, false, default(T), this.Version);
+        }
+
+        // The cell's value before a write, only for a row the index holds (any other row is picked up later). A cell of
+        // a non-nullable column that was never written has no storage behind it and holds the type's default value.
+        private Boolean TryReadOldValue(IDataColumnSearchIndex<T> index, Int32 rowIndex, out T oldValue)
+        {
+            oldValue = default(T);
+            if (index.Covers(rowIndex) == false) { return false; }
+            if (IsNull(rowIndex)) { return false; }
+            try
+            {
+                oldValue = this.valueStorage.Get(rowIndex);
+            }
+            catch (IndexOutOfRangeException)
+            {
+                oldValue = default(T);
+            }
+            return true;
+        }
+        #endregion
+
         #region Private Methods
         // Marks every row between the watermark and a row about to be written as null, because those rows were
         // appended and then skipped by this column, and a skipped cell IS null.
@@ -389,19 +503,33 @@ namespace ColumnStore.Data
         // Int32 arriving for an Int64 column, a provider handing back a widened type - behaves the way callers coming
         // from System.Data.DataTable expect. A failure is reported as a clear, column-named ArgumentException rather
         // than a bare InvalidCastException from deep inside Convert (NFR-12).
+        // Matches System.Data in two places Convert.ChangeType alone does not: a String is accepted for a Guid column
+        // (System.Data parses it), and text is read with the current culture, which is what a System.Data table uses
+        // by default (its Locale), so "1,5" or "24/11/2026" mean the same thing in both.
+        // A String column also takes any other value as its text - a Guid, for one, which is not IConvertible - the way
+        // System.Data's string storage does (IFormattable with the current culture, otherwise ToString).
         private T ConvertToColumnType(Object value)
         {
             Type targetType = typeof(T);
             Type actualType = value.GetType();
             try
             {
-                Object convertedValue = Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture);
+                if (targetType == typeof(Guid) && value is String guidText) { return (T)(Object)new Guid(guidText); }
+                if (targetType == typeof(String) && value is not IConvertible) { return (T)(Object)ToText(value); }
+                Object convertedValue = Convert.ChangeType(value, targetType, CultureInfo.CurrentCulture);
                 return (T)convertedValue;
             }
             catch (Exception conversionFailure)
             {
                 throw new ArgumentException($"Column '{this.ColumnName}' holds {targetType.FullName} but was given a value of type {actualType.FullName} that cannot be converted to it.", nameof(value), conversionFailure);
             }
+        }
+
+        // The text a String column stores for a value that is not IConvertible.
+        private static String ToText(Object value)
+        {
+            if (value is IFormattable formattable) { return formattable.ToString(null, CultureInfo.CurrentCulture); }
+            return value.ToString();
         }
         #endregion
     }

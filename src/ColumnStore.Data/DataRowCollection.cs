@@ -77,6 +77,9 @@ namespace ColumnStore.Data
         // until the indexer is used for the first time, which is what keeps the cost off tables that never touch it.
         // See the indexer for why a ref return needs real per-row storage and a single shared slot will not do.
         private List<DataRow[]> rowViewChunks;
+
+        // Number of row membership changes (rows added, deleted or cleared). Never reset.
+        private Int64 version;
         #endregion
 
         #region Constructor / Destructor
@@ -128,6 +131,16 @@ namespace ColumnStore.Data
         public Int32 PhysicalCount
         {
             get { return this.deletionTracker.PhysicalCount; }
+        }
+
+        /// <summary>
+        /// Change version of the table's row membership: increases whenever a row joins the table (Add, AddAtEnd,
+        /// AddNewRow, Add(values)), is deleted (Delete, Remove, RemoveAt) or the rows are cleared. It never decreases.
+        /// Cell writes are counted per column by <see cref="DataColumn.Version"/>.
+        /// </summary>
+        public Int64 Version
+        {
+            get { return this.version; }
         }
 
         /// <summary>Number of deleted or discarded physical slots.</summary>
@@ -203,6 +216,7 @@ namespace ColumnStore.Data
             RejectAddThatWouldMisorder(row.RowIndex);
             this.deletionTracker.MarkAlive(row.RowIndex);
             this.detachedPhysicalIndexes.Remove(row.RowIndex);
+            this.version++;
         }
 
         /// <summary>
@@ -236,6 +250,7 @@ namespace ColumnStore.Data
             ValidateDetachedRow(row, "AddAtEnd");
             Int32 sourceIndex = row.RowIndex;
             Int32 appendedIndex = this.deletionTracker.AppendAliveRow();
+            this.version++;
             DataColumnCollection columns = this.owningTable.Columns;
             for (Int32 ordinal = 0; ordinal < columns.Count; ordinal++)
             {
@@ -253,6 +268,7 @@ namespace ColumnStore.Data
         public DataRow AddNewRow()
         {
             Int32 appendedIndex = this.deletionTracker.AppendAliveRow();
+            this.version++;
             ApplyColumnDefaults(appendedIndex);
             return new DataRow(this.owningTable, appendedIndex);
         }
@@ -271,6 +287,7 @@ namespace ColumnStore.Data
             DataColumnCollection columns = this.owningTable.Columns;
             if (values.Length > columns.Count) { throw new ArgumentException($"The table has {columns.Count} columns but {values.Length} values were supplied.", nameof(values)); }
             Int32 appendedIndex = this.deletionTracker.AppendAliveRow();
+            this.version++;
             ApplyColumnDefaults(appendedIndex);
             for (Int32 ordinal = 0; ordinal < values.Length; ordinal++)
             {
@@ -296,6 +313,7 @@ namespace ColumnStore.Data
             if (IsDetachedRow(row.RowIndex)) { throw new InvalidOperationException("This row was created by NewRow and is not part of the table yet, so there is nothing to delete. Pass it to Rows.Discard to abandon it, or to Rows.Add first."); }
             if (row.RowIndex >= this.deletionTracker.PhysicalCount) { throw new ArgumentOutOfRangeException(nameof(row), row.RowIndex, "This row's storage slot is not part of the table."); }
             this.deletionTracker.MarkDeleted(row.RowIndex);
+            this.version++;
         }
 
         /// <summary>
@@ -365,6 +383,7 @@ namespace ColumnStore.Data
         public void Clear()
         {
             this.deletionTracker.Clear();
+            this.version++;
             this.detachedPhysicalIndexes = null;
             this.owningTable.Columns.ClearColumnData();
             // Drop the row-view store too. It is rebuilt lazily if the indexer is used again, so a table that is
