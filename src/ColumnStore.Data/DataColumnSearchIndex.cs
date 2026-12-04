@@ -20,7 +20,7 @@ using System.Collections.Generic;
 namespace ColumnStore.Data
 {
     /// <summary>
-    /// Value-to-rows index of one searchable column. Created by <see cref="DataColumn{T}.MakeSearchable"/>.
+    /// Value-to-rows index of one searchable column. Created by <see cref="DataColumn{T}.MakeSearchable(IEqualityComparer{T})"/>.
     /// </summary>
     /// <typeparam name="T">The column's element type.</typeparam>
     internal sealed class DataColumnSearchIndex<T> : IDataColumnSearchIndex<T>
