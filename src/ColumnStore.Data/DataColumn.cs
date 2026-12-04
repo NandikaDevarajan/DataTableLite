@@ -27,8 +27,8 @@
 //   free of any upward reference - which is where that rule earns its keep. See Spec/05_DesignDecisions.md 2.8.
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 using System;
+using System.Collections.Generic;
 using System.Data;
-using System.Runtime.CompilerServices;
 
 namespace ColumnStore.Data
 {
@@ -74,9 +74,6 @@ namespace ColumnStore.Data
 
         // The owning table, or null while the column belongs to none.
         private DataTable table;
-
-        // Number of cell writes this column has seen. Never reset, so an observer can compare two readings.
-        private Int64 version;
         #endregion
 
         #region Constructor / Destructor
@@ -164,16 +161,6 @@ namespace ColumnStore.Data
         public DataTable Table
         {
             get { return this.table; }
-        }
-
-        /// <summary>
-        /// Change version of the column's data: increases on every cell write (a value or a null) and when the column's
-        /// data is cleared. It never decreases, so two equal readings mean no cell of this column was written in
-        /// between. Row membership changes (rows added or deleted) are counted by <see cref="DataRowCollection.Version"/>.
-        /// </summary>
-        public Int64 Version
-        {
-            get { return this.version; }
         }
 
         /// <summary>
@@ -371,6 +358,49 @@ namespace ColumnStore.Data
         public abstract void Clear();
 
         /// <summary>
+        /// True when the column is searchable: it keeps a value-to-rows index, maintained on every write.
+        /// Not searchable by default (fork change, see FORK.md).
+        /// </summary>
+        public abstract Boolean IsSearchable { get; }
+
+        /// <summary>
+        /// Makes the column searchable with the type's default equality: builds the value-to-rows index once and keeps
+        /// it current on every write. A typed column also offers an overload that takes a comparer.
+        /// </summary>
+        public abstract void MakeSearchable();
+
+        /// <summary>
+        /// Stops maintaining the column's index.
+        /// </summary>
+        public abstract void RemoveSearchable();
+
+        /// <summary>
+        /// Physical slots of the live rows holding the value, in row order. Null or <see cref="DBNull"/> finds the null
+        /// cells; a value of another type is converted to the column's type first.
+        /// </summary>
+        /// <param name="value">The value to look for.</param>
+        /// <returns>Matching physical row indexes; empty when there are none.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public abstract IReadOnlyList<Int32> FindRowIndexes(Object value);
+
+        /// <summary>
+        /// The live rows holding the value, in row order. See <see cref="FindRowIndexes(Object)"/>.
+        /// </summary>
+        /// <param name="value">The value to look for.</param>
+        /// <returns>Matching rows; empty when there are none.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public IReadOnlyList<DataRow> FindRows(Object value)
+        {
+            IReadOnlyList<Int32> rowIndexes = FindRowIndexes(value);
+            DataRow[] rows = new DataRow[rowIndexes.Count];
+            for (Int32 position = 0; position < rowIndexes.Count; position++)
+            {
+                rows[position] = new DataRow(this.table, rowIndexes[position]);
+            }
+            return rows;
+        }
+
+        /// <summary>
         /// Returns the column's name, matching <see cref="System.Data.DataColumn.ToString"/>.
         /// </summary>
         /// <returns>The column name.</returns>
@@ -391,15 +421,6 @@ namespace ColumnStore.Data
         {
             this.table = owningTable;
             this.ordinal = newOrdinal;
-        }
-
-        /// <summary>
-        /// Records one change to the column's data. Called by every write path of the typed column.
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void IncrementVersion()
-        {
-            this.version++;
         }
 
         /// <summary>

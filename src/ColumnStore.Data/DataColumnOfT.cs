@@ -79,7 +79,7 @@ namespace ColumnStore.Data
 
         // The column's search index, or null when it has none. Checked once per write; a column without an index pays
         // one predictable branch and nothing else.
-        private IDataColumnSearchIndex<T> searchIndex;
+        private DataColumnSearchIndex<T> searchIndex;
         #endregion
 
         #region Constructor / Destructor
@@ -195,44 +195,95 @@ namespace ColumnStore.Data
         }
 
         /// <summary>
-        /// True when the column has a search index (see <see cref="CreateSearchIndex{TKey}"/>).
+        /// True when the column is searchable (see <see cref="MakeSearchable(IEqualityComparer{T})"/>).
         /// </summary>
-        public Boolean HasSearchIndex
+        public override Boolean IsSearchable
         {
             get { return this.searchIndex != null; }
         }
 
         /// <summary>
-        /// Makes the column searchable: creates an index that finds rows by key and is kept current on every write.
-        /// Replaces any index the column already has. Rows already in the table are indexed on the first search.
+        /// Makes the column searchable with the type's default equality.
         /// </summary>
-        /// <typeparam name="TKey">The key type.</typeparam>
-        /// <param name="keySelector">Turns a cell value into its key. A null key leaves the row out of the index.</param>
-        /// <param name="keyComparer">Compares keys; null for the key type's default comparer.</param>
-        /// <returns>The index.</returns>
-        public DataColumnSearchIndex<T, TKey> CreateSearchIndex<TKey>(Func<T, TKey> keySelector, IEqualityComparer<TKey> keyComparer)
+        public override void MakeSearchable()
         {
-            DataColumnSearchIndex<T, TKey> index = new DataColumnSearchIndex<T, TKey>(this, keySelector, keyComparer);
-            this.searchIndex = index;
-            return index;
+            MakeSearchable(null);
         }
 
         /// <summary>
-        /// Makes the column searchable by its own values, compared with <paramref name="valueComparer"/>.
+        /// Makes the column searchable: builds a value-to-rows index from the rows the table holds now and keeps it
+        /// current on every write, so <see cref="FindRows(T)"/> is a lookup instead of a scan. Calling it again
+        /// replaces the index (for example to change the comparer).
         /// </summary>
-        /// <param name="valueComparer">Compares values; null for the type's default comparer.</param>
-        /// <returns>The index.</returns>
-        public DataColumnSearchIndex<T, T> CreateSearchIndex(IEqualityComparer<T> valueComparer)
+        /// <param name="valueComparer">Compares values, e.g. <see cref="StringComparer.OrdinalIgnoreCase"/> for
+        /// case-insensitive text; null for the type's default comparer.</param>
+        public void MakeSearchable(IEqualityComparer<T> valueComparer)
         {
-            return CreateSearchIndex<T>(value => value, valueComparer);
+            this.searchIndex = new DataColumnSearchIndex<T>(this, valueComparer);
         }
 
         /// <summary>
-        /// Removes the column's search index, if it has one. Writes no longer maintain it.
+        /// Stops maintaining the column's index. Writes no longer pay for it; searching throws until the column is made
+        /// searchable again.
         /// </summary>
-        public void DropSearchIndex()
+        public override void RemoveSearchable()
         {
             this.searchIndex = null;
+        }
+
+        /// <summary>
+        /// Physical slots of the live rows holding the value, in row order.
+        /// </summary>
+        /// <param name="value">The value to look for; null finds nothing (use <see cref="FindNullRowIndexes"/>).</param>
+        /// <returns>Matching physical row indexes; empty when there are none.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public IReadOnlyList<Int32> FindRowIndexes(T value)
+        {
+            return RequireSearchIndex().FindRowIndexes(value);
+        }
+
+        /// <summary>
+        /// The live rows holding the value, in row order.
+        /// </summary>
+        /// <param name="value">The value to look for; null finds nothing.</param>
+        /// <returns>Matching rows; empty when there are none.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public IReadOnlyList<DataRow> FindRows(T value)
+        {
+            return ToRows(FindRowIndexes(value));
+        }
+
+        /// <summary>
+        /// Physical slots of the live rows whose cell is null, in row order. Null cells are not indexed, so this scans.
+        /// </summary>
+        /// <returns>Physical row indexes of null cells.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public IReadOnlyList<Int32> FindNullRowIndexes()
+        {
+            return RequireSearchIndex().FindNullRowIndexes();
+        }
+
+        /// <summary>
+        /// Physical slots of the live rows holding the value, in row order. Null or <see cref="DBNull"/> finds the null
+        /// cells; a value of another type is converted to the column's type first, and a value that cannot be
+        /// converted finds nothing.
+        /// </summary>
+        /// <param name="value">The value to look for.</param>
+        /// <returns>Matching physical row indexes; empty when there are none.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public override IReadOnlyList<Int32> FindRowIndexes(Object value)
+        {
+            DataColumnSearchIndex<T> index = RequireSearchIndex();
+            if (value == null || value is DBNull) { return index.FindNullRowIndexes(); }
+            if (value is T typedValue) { return index.FindRowIndexes(typedValue); }
+            try
+            {
+                return index.FindRowIndexes(ConvertToColumnType(value));
+            }
+            catch (ArgumentException)
+            {
+                return Array.Empty<Int32>();
+            }
         }
 
         // The write itself: the original Set.
@@ -240,7 +291,6 @@ namespace ColumnStore.Data
         private void SetCell(Int32 rowIndex, T value)
         {
             this.valueStorage.Set(rowIndex, value);
-            IncrementVersion();
             if (this.nullFlags != null)
             {
                 // Advance the watermark, then read the bit and clear it only if it was actually set. Skipping the
@@ -263,7 +313,6 @@ namespace ColumnStore.Data
         {
             if (this.nullFlags == null) { throw new InvalidOperationException($"Column '{this.ColumnName}' does not allow null values."); }
             this.nullFlags.Set(rowIndex, true);
-            IncrementVersion();
             if (rowIndex > this.highestWrittenRowIndex)
             {
                 if (rowIndex > this.highestWrittenRowIndex + 1) { MarkSkippedRowsNull(rowIndex); }
@@ -358,8 +407,8 @@ namespace ColumnStore.Data
             this.valueStorage.Clear();
             if (this.nullFlags != null) { this.nullFlags.Clear(); }
             this.highestWrittenRowIndex = NEVER_WRITTEN;
-            IncrementVersion();
-            if (this.searchIndex != null) { this.searchIndex.OnClear(this.Version); }
+            IDataColumnSearchIndex<T> index = this.searchIndex;
+            if (index != null) { index.OnClear(); }
         }
         #endregion
 
@@ -418,41 +467,66 @@ namespace ColumnStore.Data
         #endregion
 
         #region Private Methods for the Search Index
-        // Set on a column with a search index: captures the old value of a row the index holds, writes, then moves the
-        // row to its new key. Kept out of Set so a column without an index never pays for it.
+        // Set on a searchable column: captures the old value, writes, then moves the row to its new value. Kept out of
+        // Set so a column that is not searchable never pays for it.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void SetAndMaintainIndex(Int32 rowIndex, T value)
         {
             IDataColumnSearchIndex<T> index = this.searchIndex;
-            Boolean hadValue = TryReadOldValue(index, rowIndex, out T oldValue);
+            Boolean hadValue = TryReadStoredValue(rowIndex, out T oldValue);
             SetCell(rowIndex, value);
-            index.OnWrite(rowIndex, hadValue, oldValue, true, value, this.Version);
+            index.OnWrite(rowIndex, hadValue, oldValue, true, value);
         }
 
-        // SetNull on a column with a search index: the row leaves its key.
+        // SetNull on a searchable column: the row leaves its old value.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void SetNullAndMaintainIndex(Int32 rowIndex)
         {
             IDataColumnSearchIndex<T> index = this.searchIndex;
-            Boolean hadValue = TryReadOldValue(index, rowIndex, out T oldValue);
+            Boolean hadValue = TryReadStoredValue(rowIndex, out T oldValue);
             SetNullCell(rowIndex);
-            index.OnWrite(rowIndex, hadValue, oldValue, false, default(T), this.Version);
+            index.OnWrite(rowIndex, hadValue, oldValue, false, default(T));
         }
 
-        // The cell's value before a write, only for a row the index holds (any other row is picked up later). A cell of
-        // a non-nullable column that was never written has no storage behind it and holds the type's default value.
-        private Boolean TryReadOldValue(IDataColumnSearchIndex<T> index, Int32 rowIndex, out T oldValue)
+        // The index, or a clear error when the column is not searchable.
+        private DataColumnSearchIndex<T> RequireSearchIndex()
         {
-            oldValue = default(T);
-            if (index.Covers(rowIndex) == false) { return false; }
+            DataColumnSearchIndex<T> index = this.searchIndex;
+            if (index == null) { throw new InvalidOperationException($"Column '{this.ColumnName}' is not searchable. Call MakeSearchable first."); }
+            return index;
+        }
+
+        // Row views for physical slots.
+        private IReadOnlyList<DataRow> ToRows(IReadOnlyList<Int32> rowIndexes)
+        {
+            DataRow[] rows = new DataRow[rowIndexes.Count];
+            for (Int32 position = 0; position < rowIndexes.Count; position++)
+            {
+                rows[position] = new DataRow(this.Table, rowIndexes[position]);
+            }
+            return rows;
+        }
+        #endregion
+
+        #region Internal Methods for the Search Index
+        /// <summary>
+        /// The stored value of a cell, for the index. False for a null cell. A cell of a non-nullable column that was
+        /// never written has no storage behind it; it reads as not stored, because no write ever put a value there.
+        /// </summary>
+        /// <param name="rowIndex">Physical row index.</param>
+        /// <param name="value">The stored value.</param>
+        /// <returns>True when the cell holds a written value.</returns>
+        internal Boolean TryReadStoredValue(Int32 rowIndex, out T value)
+        {
+            value = default(T);
             if (IsNull(rowIndex)) { return false; }
             try
             {
-                oldValue = this.valueStorage.Get(rowIndex);
+                value = this.valueStorage.Get(rowIndex);
             }
             catch (IndexOutOfRangeException)
             {
-                oldValue = default(T);
+                return false;
             }
             return true;
         }

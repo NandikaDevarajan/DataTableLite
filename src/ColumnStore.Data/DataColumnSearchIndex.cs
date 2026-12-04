@@ -1,21 +1,18 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Author: Hubstream (fork change, see FORK.md)
-// Purpose: A searchable column: finds the rows whose cell has a given key without scanning the table. The key is the
-//   cell value passed through a caller-supplied key selector and compared with a caller-supplied comparer, so the
-//   caller decides what "equal" means (exact values, case-insensitive text, a normalised form, ...).
+// Purpose: The search index behind a searchable column: a dictionary from a cell value to the rows holding it, so
+//   finding rows by value is a dictionary lookup instead of a table scan.
 // Assumptions: Single-writer access, like the rest of the library; not thread safe. Row indices are PHYSICAL slots,
 //   which are appended and never reused, so a row's slot is a stable identity and slot order is row order.
-// Design Considerations: MAINTAINED ON WRITE. The column calls OnWrite for every cell write to a row the index already
-//   holds, moving the row from its old key to its new one, so searching after a write costs nothing extra. Rows the
-//   index does not hold yet - rows appended after it was last searched - are picked up with their current value on
-//   the next search, which keeps appends (the common case) at zero index cost.
-//   NULL CELLS ARE NOT INDEXED; FindNullRowIndexes scans for them. Rows appended without a write are null in a nullable
-//   column, and tracking them would mean hooking row creation.
-//   DELETED AND DETACHED ROWS stay in the buckets and are filtered out when results are returned, so Delete, Add and
-//   NewRow need no index work. A detached row (NewRow) becomes visible the moment it is added.
-//   SAFETY NET: the index remembers the column version it last saw. A version it did not see means a write reached the
-//   column some other way; the index then rebuilds itself instead of answering from stale buckets.
-//   Each key's rows are kept in ascending slot order, so results come back in row order.
+// Design Considerations: BUILT ONCE, MAINTAINED ON EVERY WRITE. Making a column searchable reads its current values
+//   once. From then on every Set / SetNull on the column moves the row from its old value to its new value, and Clear
+//   empties the index, so a search never rebuilds and never scans the indexed values.
+//   NOT SEARCHABLE BY DEFAULT: a column pays for an index only after MakeSearchable, and a column without one pays a
+//   single predictable null check per write.
+//   NULL CELLS ARE NOT KEPT IN THE DICTIONARY; FindNullRowIndexes scans for them.
+//   DELETED AND DETACHED ROWS stay in their lists and are filtered out when results are returned, so Delete, Add and
+//   NewRow need no index work.
+//   Each value's rows are kept in ascending slot order, so results come back in row order.
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 using System;
 using System.Collections.Generic;
@@ -23,89 +20,51 @@ using System.Collections.Generic;
 namespace ColumnStore.Data
 {
     /// <summary>
-    /// An index on one column that finds rows by key. Create it with <see cref="DataColumn{T}.CreateSearchIndex{TKey}"/>.
+    /// Value-to-rows index of one searchable column. Created by <see cref="DataColumn{T}.MakeSearchable"/>.
     /// </summary>
     /// <typeparam name="T">The column's element type.</typeparam>
-    /// <typeparam name="TKey">The key type produced by the key selector.</typeparam>
-    public sealed class DataColumnSearchIndex<T, TKey> : IDataColumnSearchIndex<T>
+    internal sealed class DataColumnSearchIndex<T> : IDataColumnSearchIndex<T>
     {
         #region Private Members
         // The indexed column.
         private readonly DataColumn<T> column;
 
-        // Turns a cell value into its key.
-        private readonly Func<T, TKey> keySelector;
-
-        // Rows per key, each list in ascending physical slot order.
-        private readonly Dictionary<TKey, List<Int32>> rowsByKey;
-
-        // Physical slots 0 .. coveredRowCount - 1 are in the buckets.
-        private Int32 coveredRowCount;
-
-        // The column version the buckets reflect.
-        private Int64 seenColumnVersion;
+        // Rows per value, each list in ascending physical slot order.
+        private readonly Dictionary<T, List<Int32>> rowsByValue;
         #endregion
 
         #region Constructor / Destructor
         /// <summary>
-        /// Creates an empty index. Rows already in the table are added on the first search.
+        /// Creates the index and adds every row that already holds a value.
         /// </summary>
         /// <param name="column">The indexed column.</param>
-        /// <param name="keySelector">Turns a cell value into its key.</param>
-        /// <param name="keyComparer">Compares keys; null for the key type's default comparer.</param>
-        internal DataColumnSearchIndex(DataColumn<T> column, Func<T, TKey> keySelector, IEqualityComparer<TKey> keyComparer)
+        /// <param name="valueComparer">Compares values; null for the type's default comparer.</param>
+        internal DataColumnSearchIndex(DataColumn<T> column, IEqualityComparer<T> valueComparer)
         {
             this.column = column ?? throw new ArgumentNullException(nameof(column));
-            this.keySelector = keySelector ?? throw new ArgumentNullException(nameof(keySelector));
-            this.rowsByKey = new Dictionary<TKey, List<Int32>>(keyComparer ?? EqualityComparer<TKey>.Default);
-            this.seenColumnVersion = column.Version;
+            this.rowsByValue = new Dictionary<T, List<Int32>>(valueComparer ?? EqualityComparer<T>.Default);
+            AddExistingRows();
         }
         #endregion
 
-        #region Public Properties
-        /// <summary>The indexed column.</summary>
-        public DataColumn<T> Column
-        {
-            get { return this.column; }
-        }
-        #endregion
-
-        #region Public Methods
+        #region Internal Methods
         /// <summary>
-        /// Physical slots of the live rows whose cell has the given key, in row order. A null key finds nothing; use
-        /// <see cref="FindNullRowIndexes"/> for null cells.
+        /// Physical slots of the live rows holding the value, in row order.
         /// </summary>
-        /// <param name="key">The key to look for.</param>
+        /// <param name="value">The value to look for; null finds nothing.</param>
         /// <returns>Matching physical row indexes; empty when there are none.</returns>
-        public IReadOnlyList<Int32> FindRowIndexes(TKey key)
+        internal IReadOnlyList<Int32> FindRowIndexes(T value)
         {
-            EnsureCurrent();
-            if (key == null) { return Array.Empty<Int32>(); }
-            if (this.rowsByKey.TryGetValue(key, out List<Int32> rowIndexes) == false) { return Array.Empty<Int32>(); }
+            if (value == null) { return Array.Empty<Int32>(); }
+            if (this.rowsByValue.TryGetValue(value, out List<Int32> rowIndexes) == false) { return Array.Empty<Int32>(); }
             return LiveRows(rowIndexes);
-        }
-
-        /// <summary>
-        /// The live rows whose cell has the given key, in row order.
-        /// </summary>
-        /// <param name="key">The key to look for.</param>
-        /// <returns>Matching rows; empty when there are none.</returns>
-        public IReadOnlyList<DataRow> FindRows(TKey key)
-        {
-            IReadOnlyList<Int32> rowIndexes = FindRowIndexes(key);
-            DataRow[] rows = new DataRow[rowIndexes.Count];
-            for (Int32 position = 0; position < rowIndexes.Count; position++)
-            {
-                rows[position] = new DataRow(this.column.Table, rowIndexes[position]);
-            }
-            return rows;
         }
 
         /// <summary>
         /// Physical slots of the live rows whose cell is null, in row order. Null cells are not indexed, so this scans.
         /// </summary>
         /// <returns>Physical row indexes of null cells.</returns>
-        public IReadOnlyList<Int32> FindNullRowIndexes()
+        internal IReadOnlyList<Int32> FindNullRowIndexes()
         {
             DataTable table = this.column.Table;
             if (table == null) { return Array.Empty<Int32>(); }
@@ -122,81 +81,39 @@ namespace ColumnStore.Data
 
         #region IDataColumnSearchIndex Implementation
         /// <inheritdoc/>
-        Boolean IDataColumnSearchIndex<T>.Covers(Int32 rowIndex)
+        void IDataColumnSearchIndex<T>.OnWrite(Int32 rowIndex, Boolean hadValue, T oldValue, Boolean hasValue, T newValue)
         {
-            return rowIndex >= 0 && rowIndex < this.coveredRowCount;
+            if (hadValue) { RemoveRow(oldValue, rowIndex); }
+            if (hasValue) { AddRow(newValue, rowIndex); }
         }
 
         /// <inheritdoc/>
-        void IDataColumnSearchIndex<T>.OnWrite(Int32 rowIndex, Boolean hadValue, T oldValue, Boolean hasValue, T newValue, Int64 columnVersion)
+        void IDataColumnSearchIndex<T>.OnClear()
         {
-            Boolean versionInStep = this.seenColumnVersion == columnVersion - 1;
-            this.seenColumnVersion = columnVersion;
-            if (versionInStep == false) { Invalidate(); return; }
-            if (rowIndex < 0 || rowIndex >= this.coveredRowCount) { return; }
-            if (hadValue) { RemoveRow(this.keySelector(oldValue), rowIndex); }
-            if (hasValue) { AddRow(this.keySelector(newValue), rowIndex); }
-        }
-
-        /// <inheritdoc/>
-        void IDataColumnSearchIndex<T>.OnClear(Int64 columnVersion)
-        {
-            this.rowsByKey.Clear();
-            this.coveredRowCount = 0;
-            this.seenColumnVersion = columnVersion;
+            this.rowsByValue.Clear();
         }
         #endregion
 
         #region Private Methods
-        // Rebuilds when a write was missed, then picks up the rows appended since the last search.
-        private void EnsureCurrent()
+        // Reads every row the column already holds a value for. Runs once, when the column is made searchable.
+        private void AddExistingRows()
         {
-            if (this.seenColumnVersion != this.column.Version)
-            {
-                Invalidate();
-                this.seenColumnVersion = this.column.Version;
-            }
             DataTable table = this.column.Table;
             if (table == null) { return; }
             Int32 physicalCount = table.Rows.PhysicalCount;
-            for (Int32 rowIndex = this.coveredRowCount; rowIndex < physicalCount; rowIndex++)
+            for (Int32 rowIndex = 0; rowIndex < physicalCount; rowIndex++)
             {
-                if (TryReadCell(rowIndex, out T value)) { AddRow(this.keySelector(value), rowIndex); }
+                if (this.column.TryReadStoredValue(rowIndex, out T value)) { AddRow(value, rowIndex); }
             }
-            this.coveredRowCount = Math.Max(this.coveredRowCount, physicalCount);
         }
 
-        // Drops every bucket; the next search re-reads all rows.
-        private void Invalidate()
+        private void AddRow(T value, Int32 rowIndex)
         {
-            this.rowsByKey.Clear();
-            this.coveredRowCount = 0;
-        }
-
-        // Reads a cell for indexing. A cell of a non-nullable column that was never written has no storage behind it
-        // and holds the type's default value, which is what System.Data reports for it too.
-        private Boolean TryReadCell(Int32 rowIndex, out T value)
-        {
-            value = default(T);
-            if (this.column.IsNull(rowIndex)) { return false; }
-            try
-            {
-                value = this.column.Get(rowIndex);
-            }
-            catch (IndexOutOfRangeException)
-            {
-                value = default(T);
-            }
-            return true;
-        }
-
-        private void AddRow(TKey key, Int32 rowIndex)
-        {
-            if (key == null) { return; }
-            if (this.rowsByKey.TryGetValue(key, out List<Int32> rowIndexes) == false)
+            if (value == null) { return; }
+            if (this.rowsByValue.TryGetValue(value, out List<Int32> rowIndexes) == false)
             {
                 rowIndexes = new List<Int32>();
-                this.rowsByKey.Add(key, rowIndexes);
+                this.rowsByValue.Add(value, rowIndexes);
             }
             if (rowIndexes.Count == 0 || rowIndexes[rowIndexes.Count - 1] < rowIndex)
             {
@@ -208,17 +125,17 @@ namespace ColumnStore.Data
             rowIndexes.Insert(~position, rowIndex);
         }
 
-        private void RemoveRow(TKey key, Int32 rowIndex)
+        private void RemoveRow(T value, Int32 rowIndex)
         {
-            if (key == null) { return; }
-            if (this.rowsByKey.TryGetValue(key, out List<Int32> rowIndexes) == false) { return; }
+            if (value == null) { return; }
+            if (this.rowsByValue.TryGetValue(value, out List<Int32> rowIndexes) == false) { return; }
             Int32 position = rowIndexes.BinarySearch(rowIndex);
             if (position < 0) { return; }
             rowIndexes.RemoveAt(position);
-            if (rowIndexes.Count == 0) { this.rowsByKey.Remove(key); }
+            if (rowIndexes.Count == 0) { this.rowsByValue.Remove(value); }
         }
 
-        // The bucket's rows that are part of the table: deleted rows and rows not yet added (NewRow) are left out.
+        // The list's rows that are part of the table: deleted rows and rows not yet added (NewRow) are left out.
         private IReadOnlyList<Int32> LiveRows(List<Int32> rowIndexes)
         {
             DataTable table = this.column.Table;
