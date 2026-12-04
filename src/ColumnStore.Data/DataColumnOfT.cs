@@ -40,6 +40,7 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
@@ -529,6 +530,149 @@ namespace ColumnStore.Data
                 return false;
             }
             return true;
+        }
+        #endregion
+
+        #region Internal Methods for Filtering, Sorting and Copying
+        /// <summary>
+        /// Builds the per-row test for one filter comparison. See <see cref="DataColumn.CreateFilterComparison"/>.
+        /// </summary>
+        /// <param name="comparisonOperator">The comparison.</param>
+        /// <param name="literal">The literal: a String, a Decimal or a Boolean.</param>
+        /// <param name="culture">The culture String cells are compared in.</param>
+        /// <returns>For a physical row index: true or false, or null when the cell is null.</returns>
+        /// <exception cref="EvaluateException">The literal cannot be converted to this column's type, or values of this
+        /// type cannot be compared.</exception>
+        internal override Func<Int32, Nullable<Boolean>> CreateFilterComparison(FilterComparisonOperator comparisonOperator, Object literal, CultureInfo culture)
+        {
+            Comparison<T> compareValues = CreateValueComparison(culture);
+            if (literal is Decimal number && IsNumericType(typeof(T)) && FitsColumnType(number) == false)
+            {
+                // A number the column's type cannot hold exactly - 2.5 against an Int32 column, or one beyond its
+                // range - is compared as a Decimal, so it simply matches nothing for "=", as in System.Data.
+                return rowIndex =>
+                {
+                    if (IsNull(rowIndex)) { return null; }
+                    Decimal cellValue = Convert.ToDecimal(Get(rowIndex), CultureInfo.InvariantCulture);
+                    return DataTableFilter.Matches(comparisonOperator, cellValue.CompareTo(number));
+                };
+            }
+            T operand = ConvertFilterLiteral(comparisonOperator, literal);
+            return rowIndex =>
+            {
+                if (IsNull(rowIndex)) { return null; }
+                return DataTableFilter.Matches(comparisonOperator, compareValues(Get(rowIndex), operand));
+            };
+        }
+
+        /// <summary>
+        /// Builds a comparison of two rows by this column's cells, null first. See
+        /// <see cref="DataColumn.CreateRowComparison"/>.
+        /// </summary>
+        /// <param name="culture">The culture String cells are compared in.</param>
+        /// <returns>A comparison of two physical row indexes.</returns>
+        internal override Comparison<Int32> CreateRowComparison(CultureInfo culture)
+        {
+            Comparison<T> compareValues = CreateValueComparison(culture);
+            return (leftRowIndex, rightRowIndex) =>
+            {
+                Boolean leftIsNull = IsNull(leftRowIndex);
+                Boolean rightIsNull = IsNull(rightRowIndex);
+                if (leftIsNull) { return rightIsNull ? 0 : -1; }
+                if (rightIsNull) { return 1; }
+                return compareValues(Get(leftRowIndex), Get(rightRowIndex));
+            };
+        }
+
+        /// <summary>
+        /// Copies one cell into a cell of another column; without boxing when the target holds the same type.
+        /// </summary>
+        /// <param name="sourceRowIndex">Physical row index in this column.</param>
+        /// <param name="targetColumn">The column to write to.</param>
+        /// <param name="targetRowIndex">Physical row index in the target column.</param>
+        internal override void CopyCellTo(Int32 sourceRowIndex, DataColumn targetColumn, Int32 targetRowIndex)
+        {
+            if (targetColumn is DataColumn<T> typedTarget)
+            {
+                if (IsNull(sourceRowIndex))
+                {
+                    typedTarget.SetNull(targetRowIndex);
+                    return;
+                }
+                typedTarget.Set(targetRowIndex, Get(sourceRowIndex));
+                return;
+            }
+            base.CopyCellTo(sourceRowIndex, targetColumn, targetRowIndex);
+        }
+        #endregion
+
+        #region Private Methods for Filtering and Sorting
+        // How two values of this column compare. A String is compared the way System.Data compares one when the table is
+        // not case sensitive (its default, and the only mode this library has): in the table's culture, ignoring case,
+        // kana type and width, and ignoring trailing spaces. Everything else uses its own ordering.
+        private Comparison<T> CreateValueComparison(CultureInfo culture)
+        {
+            if (typeof(T) == typeof(String))
+            {
+                CompareInfo compareInfo = culture.CompareInfo;
+                Comparison<String> compareText = (left, right) => CompareText(left, right, compareInfo);
+                return (Comparison<T>)(Object)compareText;
+            }
+            Boolean comparable = typeof(IComparable<T>).IsAssignableFrom(typeof(T)) || typeof(IComparable).IsAssignableFrom(typeof(T));
+            if (comparable == false) { throw new EvaluateException($"Column '{this.ColumnName}' holds {typeof(T).FullName}, whose values cannot be compared in a filter or a sort."); }
+            Comparer<T> comparer = Comparer<T>.Default;
+            return comparer.Compare;
+        }
+
+        // System.Data's string comparison: trailing spaces (and ideographic spaces) do not count.
+        private static Int32 CompareText(String left, String right, CompareInfo compareInfo)
+        {
+            Int32 leftLength = TrimmedLength(left);
+            Int32 rightLength = TrimmedLength(right);
+            return compareInfo.Compare(left, 0, leftLength, right, 0, rightLength, CompareOptions.IgnoreCase | CompareOptions.IgnoreKanaType | CompareOptions.IgnoreWidth);
+        }
+
+        private static Int32 TrimmedLength(String text)
+        {
+            Int32 length = text.Length;
+            while (length > 0 && (text[length - 1] == ' ' || text[length - 1] == '\u3000')) { length = length - 1; }
+            return length;
+        }
+
+        // Converts the filter's literal to T once. A String column takes a number or a Boolean as its invariant text.
+        private T ConvertFilterLiteral(FilterComparisonOperator comparisonOperator, Object literal)
+        {
+            if (literal is T typedLiteral) { return typedLiteral; }
+            if (typeof(T) == typeof(String)) { return (T)(Object)Convert.ToString(literal, CultureInfo.InvariantCulture); }
+            try
+            {
+                return ConvertToColumnType(literal);
+            }
+            catch (ArgumentException conversionFailure)
+            {
+                throw new EvaluateException($"Cannot perform '{DataTableFilter.Describe(comparisonOperator)}' operation on column '{this.ColumnName}' ({typeof(T).FullName}) and the value {literal} ({literal.GetType().FullName}).", conversionFailure);
+            }
+        }
+
+        // True when the number converts to T and back without changing.
+        private static Boolean FitsColumnType(Decimal number)
+        {
+            try
+            {
+                Object converted = Convert.ChangeType(number, typeof(T), CultureInfo.InvariantCulture);
+                return Convert.ToDecimal(converted, CultureInfo.InvariantCulture) == number;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+        }
+
+        private static Boolean IsNumericType(Type type)
+        {
+            return type == typeof(Byte) || type == typeof(SByte) || type == typeof(Int16) || type == typeof(UInt16)
+                || type == typeof(Int32) || type == typeof(UInt32) || type == typeof(Int64) || type == typeof(UInt64)
+                || type == typeof(Decimal) || type == typeof(Double) || type == typeof(Single);
         }
         #endregion
 

@@ -692,8 +692,7 @@ namespace ColumnStore.Data.Tests.Compatibility
             Assert.Throws<NotImplementedException>(() => table.DefaultView);
             Assert.Throws<NotImplementedException>(() => table.ChildRelations);
             Assert.Throws<NotImplementedException>(() => table.ParentRelations);
-            Assert.Throws<NotImplementedException>(() => table.Select("Id > 1"));
-            Assert.Throws<NotImplementedException>(() => table.Select("Id > 1", "Id DESC"));
+            Assert.Throws<NotImplementedException>(() => table.Select("Name LIKE 'a%'"));
             Assert.Throws<NotImplementedException>(() => table.Compute("SUM(Id)", String.Empty));
             Assert.Throws<NotImplementedException>(() => table.GetChanges());
             Assert.Throws<NotImplementedException>(() => table.RejectChanges());

@@ -82,8 +82,11 @@ the alternative — never a silent no-op.
 - **`NewRow()` rows appear in the order they were created**, not the order they were added. Identical
   to System.Data whenever nothing else joins the table in between; any `Add` that *would* reorder
   throws rather than reorder silently, and `Rows.AddAtEnd(row)` reproduces System.Data's order.
-- **Refused:** constraints and primary keys, `Select(filter)`, `Compute`, `DefaultView`,
+- **Refused:** constraints and primary keys, `Compute`, `DefaultView`,
   `GetChanges`/`RejectChanges`, XML, relations, and table events.
+- **`Select(filter, sort)` takes simple filters only** — column vs literal, `IS [NOT] NULL`, `AND`,
+  `OR`, `NOT`, parentheses; anything else throws. `ToTable(distinct, columns)` replaces
+  `DefaultView.ToTable`.
 - Not thread-safe — the same single-writer baseline as `System.Data.DataTable`.
 
 ## Related package

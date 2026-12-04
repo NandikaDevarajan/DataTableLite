@@ -27,6 +27,7 @@
 //   See Spec/05_DesignDecisions.md section 2.8.
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
 
@@ -447,14 +448,7 @@ namespace ColumnStore.Data
             clone.MinimumCapacity = this.minimumCapacity;
             for (Int32 ordinal = 0; ordinal < this.columns.Count; ordinal++)
             {
-                DataColumn source = this.columns[ordinal];
-                DataColumn copy = clone.Columns.Add(source.ColumnName, source.DataType, source.AllowDBNull);
-                copy.Caption = source.Caption;
-                copy.ReadOnly = source.ReadOnly;
-                copy.Namespace = source.Namespace;
-                copy.Prefix = source.Prefix;
-                copy.ColumnMapping = source.ColumnMapping;
-                copy.DefaultValue = source.DefaultValue;
+                AddColumnLike(clone, this.columns[ordinal]);
             }
             return clone;
         }
@@ -522,26 +516,108 @@ namespace ColumnStore.Data
         }
 
         /// <summary>
-        /// Returns the rows matching a filter expression.
+        /// Returns the visible rows matching a filter expression, in row order. Supports the simple filters - a column
+        /// compared with a literal, IS [NOT] NULL, AND, OR, NOT and parentheses - with System.Data's answers; anything
+        /// else throws NotImplementedException. See <see cref="DataTableFilter"/> for the exact grammar.
         /// </summary>
-        /// <param name="filterExpression">The filter.</param>
-        /// <returns>Never returns.</returns>
-        /// <exception cref="NotImplementedException">Always.</exception>
+        /// <param name="filterExpression">The filter, e.g. "Name = 'x' AND Id = 9". Null or blank selects every row.</param>
+        /// <returns>The matching rows.</returns>
+        /// <exception cref="EvaluateException">The filter names a column this table does not have, or compares a column
+        /// with a value that cannot be converted to the column's type.</exception>
+        /// <exception cref="SyntaxErrorException">The filter is malformed.</exception>
+        /// <exception cref="NotImplementedException">The filter uses a form outside the supported grammar.</exception>
         public DataRow[] Select(String filterExpression)
         {
-            throw new NotImplementedException("Filter expressions are not supported: parsing and evaluating them needs an expression engine this library deliberately does not have. Enumerate Rows and filter with LINQ, or filter in the database.");
+            return DataTableFilter.Select(this, filterExpression, null);
         }
 
         /// <summary>
-        /// Returns the rows matching a filter expression, in a sort order.
+        /// Returns the visible rows matching a filter expression, in a sort order. The sort is a comma-separated list of
+        /// column names, each optionally followed by ASC or DESC; it is stable, and null sorts first.
         /// </summary>
-        /// <param name="filterExpression">The filter.</param>
-        /// <param name="sort">The sort order.</param>
-        /// <returns>Never returns.</returns>
-        /// <exception cref="NotImplementedException">Always.</exception>
+        /// <param name="filterExpression">The filter; see <see cref="Select(String)"/>. Null or blank selects every row.</param>
+        /// <param name="sort">The sort order, e.g. "NodeLevel ASC, Name DESC". Null or blank keeps row order.</param>
+        /// <returns>The matching rows, sorted.</returns>
+        /// <exception cref="EvaluateException">The filter names a column this table does not have, or compares a column
+        /// with a value that cannot be converted to the column's type.</exception>
+        /// <exception cref="SyntaxErrorException">The filter or the sort is malformed.</exception>
+        /// <exception cref="IndexOutOfRangeException">The sort names a column this table does not have.</exception>
+        /// <exception cref="NotImplementedException">The filter uses a form outside the supported grammar.</exception>
         public DataRow[] Select(String filterExpression, String sort)
         {
-            throw new NotImplementedException("Filter expressions are not supported. Enumerate Rows and filter with LINQ, or filter in the database.");
+            return DataTableFilter.Select(this, filterExpression, sort);
+        }
+
+        /// <summary>
+        /// Returns a new table holding the visible rows of the given columns, optionally without duplicate rows. The
+        /// replacement for <c>DefaultView.ToTable(distinct, columnNames)</c>, which needs a DataView this library does not
+        /// have; the arguments and the result are the same.
+        /// </summary>
+        /// <param name="distinct">True to keep only the first of rows whose values are equal in every returned column
+        /// (two nulls are equal; text is compared exactly, as DataView does).</param>
+        /// <param name="columnNames">The columns to return, in this order. None means every column, in table order.</param>
+        /// <returns>The new table, with this table's name, namespace and locale.</returns>
+        /// <exception cref="ArgumentException">A column name is not in this table, or is given twice.</exception>
+        public DataTable ToTable(Boolean distinct, params String[] columnNames)
+        {
+            DataColumn[] sourceColumns = ResolveColumns(columnNames);
+            DataTable result = new DataTable(this.tableName, this.tableNamespace);
+            result.Prefix = this.prefix;
+            result.Locale = this.locale;
+            DataColumn[] targetColumns = new DataColumn[sourceColumns.Length];
+            for (Int32 position = 0; position < sourceColumns.Length; position++)
+            {
+                targetColumns[position] = AddColumnLike(result, sourceColumns[position]);
+            }
+            HashSet<RowValues> seen = distinct ? new HashSet<RowValues>() : null;
+            foreach (DataRow sourceRow in this.rows)
+            {
+                Int32 sourceRowIndex = sourceRow.RowIndex;
+                if (seen != null)
+                {
+                    Object[] values = new Object[sourceColumns.Length];
+                    for (Int32 position = 0; position < sourceColumns.Length; position++)
+                    {
+                        values[position] = sourceColumns[position].GetValue(sourceRowIndex);
+                    }
+                    if (seen.Add(new RowValues(values)) == false) { continue; }
+                }
+                Int32 targetRowIndex = result.Rows.AddNewRow().RowIndex;
+                for (Int32 position = 0; position < sourceColumns.Length; position++)
+                {
+                    sourceColumns[position].CopyCellTo(sourceRowIndex, targetColumns[position], targetRowIndex);
+                }
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Copies one column's values into another table, row by row in row order: the first visible row of this table
+        /// into the first visible row of the target, and so on. The target gets the column, with this column's type and
+        /// definition, when it does not have one of that name; when it has one, the values are written into it and
+        /// converted to its type as any write is.
+        /// </summary>
+        /// <param name="targetTable">The table to copy into. Must have the same number of visible rows.</param>
+        /// <param name="columnName">The column to copy.</param>
+        /// <returns>The target table's column.</returns>
+        /// <exception cref="ArgumentNullException">The target table or the column name is null.</exception>
+        /// <exception cref="ArgumentException">The column is not in this table, the target is this table, or the two
+        /// tables have different numbers of rows.</exception>
+        public DataColumn CopyColumnTo(DataTable targetTable, String columnName)
+        {
+            if (targetTable == null) { throw new ArgumentNullException(nameof(targetTable)); }
+            if (columnName == null) { throw new ArgumentNullException(nameof(columnName)); }
+            if (ReferenceEquals(targetTable, this)) { throw new ArgumentException($"Cannot copy column '{columnName}' of table '{this.tableName}' into the same table.", nameof(targetTable)); }
+            DataColumn sourceColumn = this.columns.RequireColumn(columnName);
+            if (targetTable.Rows.Count != this.rows.Count) { throw new ArgumentException($"Cannot copy column '{columnName}': table '{this.tableName}' has {this.rows.Count} rows and table '{targetTable.TableName}' has {targetTable.Rows.Count}. Both must have the same number of rows.", nameof(targetTable)); }
+            DataColumn targetColumn = targetTable.Columns[sourceColumn.ColumnName] ?? AddColumnLike(targetTable, sourceColumn);
+            DataRowCollection.Enumerator targetRows = targetTable.Rows.GetEnumerator();
+            foreach (DataRow sourceRow in this.rows)
+            {
+                targetRows.MoveNext();
+                sourceColumn.CopyCellTo(sourceRow.RowIndex, targetColumn, targetRows.Current.RowIndex);
+            }
+            return targetColumn;
         }
 
         /// <summary>
@@ -666,6 +742,81 @@ namespace ColumnStore.Data
         private static NotImplementedException BuildEventRefusal(String eventName)
         {
             return new NotImplementedException($"{eventName} is not supported. Firing table events would put a delegate check and an EventArgs allocation on the per-row path, which is exactly the cost this library exists to remove - and accepting the subscription without ever firing it would leave your handler silently dead. Do the work at the call site that changes the data instead.");
+        }
+
+        // Adds to a table a column with the same name, type, nullability and definition as the given one.
+        private static DataColumn AddColumnLike(DataTable targetTable, DataColumn source)
+        {
+            DataColumn copy = targetTable.Columns.Add(source.ColumnName, source.DataType, source.AllowDBNull);
+            copy.Caption = source.Caption;
+            copy.ReadOnly = source.ReadOnly;
+            copy.Namespace = source.Namespace;
+            copy.Prefix = source.Prefix;
+            copy.ColumnMapping = source.ColumnMapping;
+            copy.DefaultValue = source.DefaultValue;
+            return copy;
+        }
+
+        // The named columns, in the given order; every column when none are named.
+        private DataColumn[] ResolveColumns(String[] columnNames)
+        {
+            if (columnNames == null || columnNames.Length == 0)
+            {
+                DataColumn[] allColumns = new DataColumn[this.columns.Count];
+                for (Int32 ordinal = 0; ordinal < allColumns.Length; ordinal++) { allColumns[ordinal] = this.columns[ordinal]; }
+                return allColumns;
+            }
+            DataColumn[] namedColumns = new DataColumn[columnNames.Length];
+            HashSet<DataColumn> alreadyNamed = new HashSet<DataColumn>();
+            for (Int32 position = 0; position < columnNames.Length; position++)
+            {
+                if (columnNames[position] == null) { throw new ArgumentException("A column name is null.", nameof(columnNames)); }
+                DataColumn column = this.columns.RequireColumn(columnNames[position]);
+                if (alreadyNamed.Add(column) == false) { throw new ArgumentException($"Column '{column.ColumnName}' is named more than once.", nameof(columnNames)); }
+                namedColumns[position] = column;
+            }
+            return namedColumns;
+        }
+        #endregion
+
+        #region Nested Types
+        // One row's values, compared value by value with Object.Equals - what DataView.ToTable(distinct) does.
+        private readonly struct RowValues : IEquatable<RowValues>
+        {
+            private readonly Object[] values;
+            private readonly Int32 hashCode;
+
+            internal RowValues(Object[] values)
+            {
+                this.values = values;
+                Int32 hash = 17;
+                for (Int32 position = 0; position < values.Length; position++)
+                {
+                    Object value = values[position];
+                    hash = unchecked((hash * 31) + (value == null ? 0 : value.GetHashCode()));
+                }
+                this.hashCode = hash;
+            }
+
+            public Boolean Equals(RowValues other)
+            {
+                if (other.values.Length != this.values.Length) { return false; }
+                for (Int32 position = 0; position < this.values.Length; position++)
+                {
+                    if (Equals(this.values[position], other.values[position]) == false) { return false; }
+                }
+                return true;
+            }
+
+            public override Boolean Equals(Object obj)
+            {
+                return obj is RowValues other && Equals(other);
+            }
+
+            public override Int32 GetHashCode()
+            {
+                return this.hashCode;
+            }
         }
         #endregion
     }

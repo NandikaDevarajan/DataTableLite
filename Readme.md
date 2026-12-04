@@ -313,9 +313,14 @@ Anything needing machinery this library deliberately does not have throws `NotIm
 with a message naming the alternative — never a silent no-op, which would hand back wrong answers
 instead of a stack trace.
 
-Constraints, primary keys, `Unique`, `AutoIncrement` · `Select(filter)`, `Compute`, `DefaultView` ·
+Constraints, primary keys, `Unique`, `AutoIncrement` · `Compute`, `DefaultView` ·
 `GetChanges`, `RejectChanges`, `RowError` · `ReadXml` / `WriteXml` · `Relations` and `Merge` ·
 table events (firing would cost per row; never firing would be silent).
+
+`Select(filter, sort)` supports the simple filters only — a column compared with a literal
+(`=`, `<>`, `<`, `<=`, `>`, `>=`), `IS [NOT] NULL`, `AND`, `OR`, `NOT`, parentheses — with
+System.Data's answers; any other form (`LIKE`, `IN`, functions) throws `NotImplementedException`.
+`DefaultView.ToTable(distinct, columns)` is `ToTable(distinct, columns)` on the table itself.
 
 `AcceptChanges` and `BeginLoadData` are no-ops, and exactly right: writes are already committed, and
 there are no indexes to suspend.

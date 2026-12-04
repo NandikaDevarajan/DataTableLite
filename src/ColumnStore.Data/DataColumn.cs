@@ -29,6 +29,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 
 namespace ColumnStore.Data
 {
@@ -401,6 +402,22 @@ namespace ColumnStore.Data
         }
 
         /// <summary>
+        /// True when the column holds no value in any visible row of its table: every such cell is null. Also true
+        /// when the table has no rows, or the column belongs to no table. Deleted rows are not looked at. Reads the
+        /// column's null flags only - no value is read or boxed - and stops at the first row that holds a value.
+        /// </summary>
+        /// <returns>True when no visible row holds a value in this column.</returns>
+        public Boolean IsEmpty()
+        {
+            if (this.table == null) { return true; }
+            foreach (DataRow row in this.table.Rows)
+            {
+                if (IsNull(row.RowIndex) == false) { return false; }
+            }
+            return true;
+        }
+
+        /// <summary>
         /// Returns the column's name, matching <see cref="System.Data.DataColumn.ToString"/>.
         /// </summary>
         /// <returns>The column name.</returns>
@@ -431,6 +448,36 @@ namespace ColumnStore.Data
         internal void OverwriteName(String newName)
         {
             this.columnName = newName;
+        }
+
+        /// <summary>
+        /// Builds the test one filter comparison makes on a row: this column's cell against a literal, for
+        /// <see cref="DataTable.Select(String)"/>. The literal is converted to the column's type once, here, so the
+        /// per-row test reads the typed cell and compares it without boxing.
+        /// </summary>
+        /// <param name="comparisonOperator">The comparison.</param>
+        /// <param name="literal">The literal: a String, a Decimal or a Boolean.</param>
+        /// <param name="culture">The culture String cells are compared in (the table's Locale).</param>
+        /// <returns>For a physical row index: true or false, or null when the cell is null.</returns>
+        internal abstract Func<Int32, Nullable<Boolean>> CreateFilterComparison(FilterComparisonOperator comparisonOperator, Object literal, CultureInfo culture);
+
+        /// <summary>
+        /// Builds a comparison of two rows by this column's cells, for sorting. Null sorts first.
+        /// </summary>
+        /// <param name="culture">The culture String cells are compared in (the table's Locale).</param>
+        /// <returns>A comparison of two physical row indexes.</returns>
+        internal abstract Comparison<Int32> CreateRowComparison(CultureInfo culture);
+
+        /// <summary>
+        /// Copies one cell of this column into a cell of another column, which may belong to another table. A null cell
+        /// stays null. The generic column copies without boxing when the target has the same type.
+        /// </summary>
+        /// <param name="sourceRowIndex">Physical row index in this column.</param>
+        /// <param name="targetColumn">The column to write to.</param>
+        /// <param name="targetRowIndex">Physical row index in the target column.</param>
+        internal virtual void CopyCellTo(Int32 sourceRowIndex, DataColumn targetColumn, Int32 targetRowIndex)
+        {
+            targetColumn.SetValue(targetRowIndex, GetValue(sourceRowIndex));
         }
 
         /// <summary>
