@@ -27,7 +27,9 @@
 //   free of any upward reference - which is where that rule earns its keep. See Spec/05_DesignDecisions.md 2.8.
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 using System;
+using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 
 namespace ColumnStore.Data
 {
@@ -357,6 +359,65 @@ namespace ColumnStore.Data
         public abstract void Clear();
 
         /// <summary>
+        /// True when the column is searchable: it keeps a value-to-rows index, maintained on every write.
+        /// Not searchable by default (fork change, see FORK.md).
+        /// </summary>
+        public abstract Boolean IsSearchable { get; }
+
+        /// <summary>
+        /// Makes the column searchable with the type's default equality: builds the value-to-rows index once and keeps
+        /// it current on every write. A typed column also offers an overload that takes a comparer.
+        /// </summary>
+        public abstract void MakeSearchable();
+
+        /// <summary>
+        /// Stops maintaining the column's index.
+        /// </summary>
+        public abstract void RemoveSearchable();
+
+        /// <summary>
+        /// Physical slots of the live rows holding the value, in row order. Null or <see cref="DBNull"/> finds the null
+        /// cells; a value of another type is converted to the column's type first.
+        /// </summary>
+        /// <param name="value">The value to look for.</param>
+        /// <returns>Matching physical row indexes; empty when there are none.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public abstract IReadOnlyList<Int32> FindRowIndexes(Object value);
+
+        /// <summary>
+        /// The live rows holding the value, in row order. See <see cref="FindRowIndexes(Object)"/>.
+        /// </summary>
+        /// <param name="value">The value to look for.</param>
+        /// <returns>Matching rows; empty when there are none.</returns>
+        /// <exception cref="InvalidOperationException">The column is not searchable.</exception>
+        public IReadOnlyList<DataRow> FindRows(Object value)
+        {
+            IReadOnlyList<Int32> rowIndexes = FindRowIndexes(value);
+            DataRow[] rows = new DataRow[rowIndexes.Count];
+            for (Int32 position = 0; position < rowIndexes.Count; position++)
+            {
+                rows[position] = new DataRow(this.table, rowIndexes[position]);
+            }
+            return rows;
+        }
+
+        /// <summary>
+        /// True when the column holds no value in any visible row of its table: every such cell is null. Also true
+        /// when the table has no rows, or the column belongs to no table. Deleted rows are not looked at. Reads the
+        /// column's null flags only - no value is read or boxed - and stops at the first row that holds a value.
+        /// </summary>
+        /// <returns>True when no visible row holds a value in this column.</returns>
+        public Boolean IsEmpty()
+        {
+            if (this.table == null) { return true; }
+            foreach (DataRow row in this.table.Rows)
+            {
+                if (IsNull(row.RowIndex) == false) { return false; }
+            }
+            return true;
+        }
+
+        /// <summary>
         /// Returns the column's name, matching <see cref="System.Data.DataColumn.ToString"/>.
         /// </summary>
         /// <returns>The column name.</returns>
@@ -387,6 +448,36 @@ namespace ColumnStore.Data
         internal void OverwriteName(String newName)
         {
             this.columnName = newName;
+        }
+
+        /// <summary>
+        /// Builds the test one filter comparison makes on a row: this column's cell against a literal, for
+        /// <see cref="DataTable.Select(String)"/>. The literal is converted to the column's type once, here, so the
+        /// per-row test reads the typed cell and compares it without boxing.
+        /// </summary>
+        /// <param name="comparisonOperator">The comparison.</param>
+        /// <param name="literal">The literal: a String, a Decimal or a Boolean.</param>
+        /// <param name="culture">The culture String cells are compared in (the table's Locale).</param>
+        /// <returns>For a physical row index: true or false, or null when the cell is null.</returns>
+        internal abstract Func<Int32, Nullable<Boolean>> CreateFilterComparison(FilterComparisonOperator comparisonOperator, Object literal, CultureInfo culture);
+
+        /// <summary>
+        /// Builds a comparison of two rows by this column's cells, for sorting. Null sorts first.
+        /// </summary>
+        /// <param name="culture">The culture String cells are compared in (the table's Locale).</param>
+        /// <returns>A comparison of two physical row indexes.</returns>
+        internal abstract Comparison<Int32> CreateRowComparison(CultureInfo culture);
+
+        /// <summary>
+        /// Copies one cell of this column into a cell of another column, which may belong to another table. A null cell
+        /// stays null. The generic column copies without boxing when the target has the same type.
+        /// </summary>
+        /// <param name="sourceRowIndex">Physical row index in this column.</param>
+        /// <param name="targetColumn">The column to write to.</param>
+        /// <param name="targetRowIndex">Physical row index in the target column.</param>
+        internal virtual void CopyCellTo(Int32 sourceRowIndex, DataColumn targetColumn, Int32 targetRowIndex)
+        {
+            targetColumn.SetValue(targetRowIndex, GetValue(sourceRowIndex));
         }
 
         /// <summary>

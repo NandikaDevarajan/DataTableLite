@@ -187,8 +187,9 @@ NotImplementedException with a message saying what to do instead:
 
   constraints, primary keys, Unique, AutoIncrement, MaxLength   no index or
                                                                 constraint engine
-  Select(filter), Compute, DefaultView, DisplayExpression       no expression
-                                                                engine
+  Compute, DefaultView, DisplayExpression,                      no expression
+  Select(filter) beyond column-vs-literal, IS [NOT] NULL,       engine
+    AND, OR, NOT and parentheses
   GetChanges, RejectChanges, CancelEdit, RowError               no per-row
                                                                 original values
   Relations, DataSet.Merge                                      no keys to match

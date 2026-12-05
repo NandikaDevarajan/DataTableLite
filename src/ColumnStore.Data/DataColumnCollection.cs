@@ -437,6 +437,70 @@ namespace ColumnStore.Data
         }
 
         /// <summary>
+        /// Changes a column's type. A column's type is fixed when it is created, because its storage is chosen from it,
+        /// so this builds a new column of the new type - same name, position, nullability and definition - copies every
+        /// value into it, converted, and puts it in the old column's place. Converting the same way any write converts:
+        /// see <see cref="ChangeDataType(String, Type, Func{Object, Object})"/> to convert another way.
+        /// </summary>
+        /// <param name="columnName">The column.</param>
+        /// <param name="newType">The new type. A <see cref="System.Nullable{T}"/> type is unwrapped and makes the column
+        /// nullable.</param>
+        /// <returns>The column now in the table: the new one, or the same one when it already has that type.</returns>
+        /// <exception cref="ArgumentNullException">The name or the type is null.</exception>
+        /// <exception cref="ArgumentException">No column has that name, or a value cannot be converted to the new type.
+        /// The table is then unchanged.</exception>
+        public DataColumn ChangeDataType(String columnName, Type newType)
+        {
+            return ChangeDataType(columnName, newType, null);
+        }
+
+        /// <summary>
+        /// Changes a column's type, converting each value with the given converter. See
+        /// <see cref="ChangeDataType(String, Type)"/>. The converter is called once for each non-null value of each row,
+        /// deleted rows excepted, and for the default value; what it returns is written to the new column (null or
+        /// <see cref="DBNull"/> makes the cell null; any other value is converted to the new type as any write is).
+        /// <para>Nothing in the table changes until every value has converted, so a failure leaves the old column in
+        /// place. A typed handle (<see cref="DataColumn{T}"/>) taken on the old column before the change still reads the
+        /// old values; take a new one. A searchable column stays searchable, with the default comparer.</para>
+        /// </summary>
+        /// <param name="columnName">The column.</param>
+        /// <param name="newType">The new type. A <see cref="System.Nullable{T}"/> type is unwrapped and makes the column
+        /// nullable.</param>
+        /// <param name="converter">Converts one value; null converts the way any write does.</param>
+        /// <returns>The column now in the table: the new one, or the same one when it already has that type.</returns>
+        /// <exception cref="ArgumentNullException">The name or the type is null.</exception>
+        /// <exception cref="ArgumentException">No column has that name, or a value cannot be converted to the new type.
+        /// The table is then unchanged.</exception>
+        public DataColumn ChangeDataType(String columnName, Type newType, Func<Object, Object> converter)
+        {
+            if (columnName == null) { throw new ArgumentNullException(nameof(columnName)); }
+            if (newType == null) { throw new ArgumentNullException(nameof(newType)); }
+            DataColumn oldColumn = RequireColumn(columnName);
+            Type underlyingType = Nullable.GetUnderlyingType(newType);
+            Type elementType = underlyingType ?? newType;
+            if (oldColumn.DataType == elementType) { return oldColumn; }
+            Boolean allowDBNull = oldColumn.AllowDBNull || underlyingType != null;
+            DataColumn newColumn = DataColumnFactory.Create(oldColumn.ColumnName, elementType, allowDBNull);
+            newColumn.Caption = oldColumn.Caption;
+            newColumn.ReadOnly = oldColumn.ReadOnly;
+            newColumn.Namespace = oldColumn.Namespace;
+            newColumn.Prefix = oldColumn.Prefix;
+            newColumn.ColumnMapping = oldColumn.ColumnMapping;
+            foreach (Object key in oldColumn.ExtendedProperties.Keys) { newColumn.ExtendedProperties[key] = oldColumn.ExtendedProperties[key]; }
+            if (oldColumn.HasDefaultValue) { newColumn.DefaultValue = converter == null ? oldColumn.DefaultValue : converter(oldColumn.DefaultValue); }
+            CopyConvertedValues(oldColumn, newColumn, converter);
+
+            Int32 ordinal = oldColumn.Ordinal;
+            this.columns[ordinal] = newColumn;
+            newColumn.Attach(this.owningTable, ordinal);
+            oldColumn.Attach(null, -1);
+            RefreshDefaultValueState();
+            // After Attach: the index reads the table's rows to leave deleted and detached ones out of its answers.
+            if (oldColumn.IsSearchable) { newColumn.MakeSearchable(); }
+            return newColumn;
+        }
+
+        /// <summary>
         /// Returns an enumerator over the columns in ordinal order.
         /// </summary>
         /// <returns>The enumerator.</returns>
@@ -601,6 +665,26 @@ namespace ColumnStore.Data
             column.Attach(this.owningTable, ordinal);
             MarkExistingRowsNull(column);
             if (column.HasDefaultValue) { this.hasDefaultValues = true; }
+        }
+
+        // Writes every row's value of the old column, converted, into the new column, which is not yet in the schema.
+        // Deleted rows are skipped: nothing reads them, and a value there must not stop the change.
+        private void CopyConvertedValues(DataColumn oldColumn, DataColumn newColumn, Func<Object, Object> converter)
+        {
+            if (this.owningTable == null) { return; }
+            DataRowCollection rows = this.owningTable.Rows;
+            Int32 physicalCount = rows.PhysicalCount;
+            for (Int32 rowIndex = 0; rowIndex < physicalCount; rowIndex++)
+            {
+                if (rows.IsDeleted(rowIndex)) { continue; }
+                if (oldColumn.IsNull(rowIndex))
+                {
+                    newColumn.SetValue(rowIndex, null);
+                    continue;
+                }
+                Object value = oldColumn.GetValue(rowIndex);
+                newColumn.SetValue(rowIndex, converter == null ? value : converter(value));
+            }
         }
 
         // Rebuilds the name map and every column's cached ordinal after a removal or a move. O(columns), and only on

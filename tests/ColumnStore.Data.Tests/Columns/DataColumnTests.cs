@@ -312,6 +312,63 @@ namespace ColumnStore.Data.Tests.Columns
         }
 
         /// <summary>
+        /// A String written to a Guid column is parsed, as System.Data does, and a malformed one fails naming the column.
+        /// </summary>
+        [Fact]
+        public void SetValueStringIntoGuidColumnParsesLikeSystemData()
+        {
+            DataColumnCollection columns = new DataColumnCollection();
+            DataColumn<Guid> key = columns.Add<Guid>("Key");
+            IDataColumn erased = key;
+            Guid expected = new Guid("6F9619FF-8B86-D011-B42D-00C04FC964FF");
+            erased.SetValue(0, expected.ToString());
+            Assert.Equal(expected, key.Get(0));
+            ArgumentException failure = Assert.Throws<ArgumentException>(() => erased.SetValue(0, "not-a-guid"));
+            Assert.Contains("Key", failure.Message);
+        }
+
+        /// <summary>
+        /// A Guid (not IConvertible) written to a String column is stored as its text, as System.Data does.
+        /// </summary>
+        [Fact]
+        public void SetValueGuidIntoStringColumnStoresTextLikeSystemData()
+        {
+            DataColumnCollection columns = new DataColumnCollection();
+            DataColumn<String> key = columns.Add<String>("Key");
+            IDataColumn erased = key;
+            Guid value = new Guid("6F9619FF-8B86-D011-B42D-00C04FC964FF");
+            erased.SetValue(0, value);
+            Assert.Equal(value.ToString(), key.Get(0));
+
+            System.Data.DataTable systemTable = new System.Data.DataTable();
+            systemTable.Columns.Add("Key", typeof(String));
+            systemTable.Rows.Add(value);
+            Assert.Equal(systemTable.Rows[0]["Key"], key.Get(0));
+        }
+
+        /// <summary>
+        /// Text is converted with the current culture, which is what a System.Data table uses by default (its Locale).
+        /// </summary>
+        [Fact]
+        public void SetValueTextUsesCurrentCultureLikeSystemData()
+        {
+            System.Globalization.CultureInfo original = System.Globalization.CultureInfo.CurrentCulture;
+            try
+            {
+                System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                DataColumnCollection columns = new DataColumnCollection();
+                DataColumn<Decimal> amount = columns.Add<Decimal>("Amount");
+                IDataColumn erased = amount;
+                erased.SetValue(0, "1,5");
+                Assert.Equal(1.5m, amount.Get(0));
+            }
+            finally
+            {
+                System.Globalization.CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        /// <summary>
         /// Clear releases values and null tracking together. A cleared nullable column reports every cell null again;
         /// a cleared non-nullable column has no storage to read from.
         /// </summary>
